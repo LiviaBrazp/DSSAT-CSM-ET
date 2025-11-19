@@ -1,0 +1,33 @@
+# ======================
+# IGNORAR BUILD / VS / CMAKE / FORTRAN
+# ======================
+
+# Pastas geradas automaticamente
+build/
+x64/
+Debug/
+Release/
+CMakeFiles/
+Testing/
+
+# Arquivos gerados automaticamente
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# VS Projects (não versionar)
+*.sln
+*.vcxproj
+*.vcxproj.filters
+
+# Fortran compilado
+*.obj
+*.mod
+*.exe
+*.dll
+*.pdb
+*.ilk
+
+# Logs e temporários
+*.log
+*.tmp
