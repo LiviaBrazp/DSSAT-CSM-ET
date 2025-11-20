@@ -1446,78 +1446,59 @@ C=======================================================================
       
 
 C=======================================================================
-C  PETMON – Implementação correta da Equação (5) de Penman–Monteith
-C  Ajustada para:
-C   - Unidades coerentes
-C   - Conversão MJ → mm
-C   - Cp e rho nas unidades corretas
-C   - Mesmo esquema de vento/radiação usado em PETPER
-C   - Enviar REFET/KC/KE/KCB ao SPAM (necessário para particionar ET)
+C  PETMON – Penman–Monteith original (Eq. 5) com MESMA estrutura da PETPER
 C=======================================================================
 
       SUBROUTINE PETMON(
-     &   MSALB, SRAD, TAVG, TDEW,
-     &   TMAX, TMIN, VAPR, WINDSP, WINDHT, XHLAI,
-     &   XELEV,
-     &   EO )
+     &   MSALB, SRAD, TAVG, TDEW, TMAX, TMIN,
+     &   VAPR, WINDSP, WINDHT, XHLAI, XELEV,
+     &   EO)
 
-      USE ModuleData
       IMPLICIT NONE
       SAVE
 
-C-----------------------------------------------------------------------
-C ENTRADAS
-C-----------------------------------------------------------------------
-      REAL MSALB, SRAD, TAVG, TDEW
-      REAL TMAX, TMIN, VAPR
-      REAL WINDSP, WINDHT, XHLAI
-      REAL XELEV
+! INPUTS
+      REAL MSALB, SRAD, TAVG, TDEW, TMAX, TMIN
+      REAL VAPR, WINDSP, WINDHT, XHLAI, XELEV
 
-C SAÍDA
+! OUTPUT
       REAL EO
 
-C-----------------------------------------------------------------------
-C VARIÁVEIS INTERNAS
-C-----------------------------------------------------------------------
+! INTERNAL
       REAL es, ea, VPD
       REAL delta, gamma
-      REAL Rns, Rnl, Rnet
+      REAL Rns, Rnl, Rn, G
+      REAL WINDMS, u2, ra, rc_over_ra
+      REAL Patm, rho_air, Cp_air, Tk
       REAL Tkelv_max, Tkelv_min
-      REAL u2, ra, rc_over_ra
-      REAL Patm
-      REAL Cp_air, rho_air
-      REAL numerator, denominator
-      REAL lambda
 
-C-----------------------------------------------------------------------
-C 1) Velocidade do vento a 2 m (FAO56) – igual PETPER
-C    WINDSP vem em km/d → PET já recebe WINDSP ajustado pelo WEATHR
-C-----------------------------------------------------------------------
-      u2 = WINDSP * 4.87 / ALOG(67.8 * WINDHT - 5.42)
+!--------------------------------------------------------
+! 1. Vento e vapor
+!--------------------------------------------------------
+      WINDMS = WINDSP / 86.4        ! km/d → m/s
+      u2 = WINDMS * 4.87 / ALOG(67.8*WINDHT - 5.42)
       IF (u2 .LT. 0.1) u2 = 0.1
 
-C-----------------------------------------------------------------------
-C 2) Pressões de vapor (kPa)
-C-----------------------------------------------------------------------
       es = 0.6108 * EXP(17.27*TAVG/(TAVG+237.3))
       ea = 0.6108 * EXP(17.27*TDEW/(TDEW+237.3))
       VPD = MAX(0.0, es - ea)
 
-C-----------------------------------------------------------------------
-C 3) Inclinação da curva de saturação (kPa/°C)
-C-----------------------------------------------------------------------
       delta = 4098.0 * es / ((TAVG+237.3)*(TAVG+237.3))
 
-C-----------------------------------------------------------------------
-C 4) Pressão atmosférica e γ psicrométrico
-C-----------------------------------------------------------------------
-      Patm  = 101.3 * ((293.0 - 0.0065*XELEV)/293.0)**5.26   ! kPa
+!--------------------------------------------------------
+! 2. Pressão e constante psicrométrica
+!--------------------------------------------------------
+      Patm = 101.3 * ((293.0 - 0.0065*XELEV)/293.0)**5.26
       gamma = 0.000665 * Patm
 
-C-----------------------------------------------------------------------
-C 5) Radiação líquida FAO56
-C-----------------------------------------------------------------------
-      Rns = (1.0 - MSALB) * SRAD
+!--------------------------------------------------------
+! 3. Radiação líquida (mesmo esquema da PETPER)
+!--------------------------------------------------------
+      IF (XHLAI .LE. 0.0) THEN
+         Rns = (1.0 - MSALB) * SRAD
+      ELSE
+         Rns = (1.0 - 0.23) * SRAD
+      ENDIF
 
       Tkelv_max = TMAX + 273.16
       Tkelv_min = TMIN + 273.16
@@ -1526,48 +1507,33 @@ C-----------------------------------------------------------------------
      &     ((Tkelv_max**4 + Tkelv_min**4)/2.0) *
      &     (0.34 - 0.14*SQRT(ea))
 
-      Rnet = Rns - Rnl
+      Rn = Rns - Rnl
+      G = 0.0
 
-C-----------------------------------------------------------------------
-C 6) Resistência aerodinâmica (s/m)
-C-----------------------------------------------------------------------
+!--------------------------------------------------------
+! 4. Aerodinâmica Pereira (mesmo PETPER)
+!--------------------------------------------------------
       ra = 208.0 / u2
+      rc_over_ra = 3.414*SQRT(u2) - 3.205
 
-C-----------------------------------------------------------------------
-C 7) Termo rc/ra (adimensional)
-C-----------------------------------------------------------------------
-      rc_over_ra = 3.414 * SQRT(u2) - 3.205
+!--------------------------------------------------------
+! 5. Cp e densidade do ar
+!--------------------------------------------------------
+      Cp_air = 1.0048 / 1000.0    ! MJ kg-1 C-1
+      Tk = TAVG + 273.16
+      rho_air = 3.486 * Patm / Tk ! kg/m³
 
-C-----------------------------------------------------------------------
-C 8) Termos físicos corretos
-C-----------------------------------------------------------------------
-      Cp_air  = 1.013E-3     ! MJ/kg°C
-      rho_air = 1.225        ! kg/m³
-      lambda  = 2.45         ! MJ/kg (latent heat)
+!--------------------------------------------------------
+! 6. Penman-Monteith Eq. (5)
+!--------------------------------------------------------
+      EO = ( delta*(Rn-G)
+     &     + rho_air*Cp_air*(VPD/ra) )
+     &     / ( delta + gamma*(1.0 + rc_over_ra) )
 
-C-----------------------------------------------------------------------
-C 9) Equação (5) – Penman–Monteith original (MJ/m²/d)
-C-----------------------------------------------------------------------
-      numerator =
-     &   delta * Rnet
-     & + 1000.0 * rho_air * Cp_air * (VPD / ra) ! <--- ADICIONAMOS 1000.0
+      EO = MAX(EO, 0.0001)
 
-      denominator =
-     &   delta + gamma * (1.0 + rc_over_ra)
-
-      EO = numerator / denominator        ! em MJ/m²/d
-
-C-----------------------------------------------------------------------
-C 10) Converter MJ/m²/d → mm/d
-C-----------------------------------------------------------------------
-      EO = EO / lambda
-      EO = MAX(EO, 0.0)
-
-C-----------------------------------------------------------------------
       RETURN
       END SUBROUTINE PETMON
-
-C=======================================================================
 
 
 
