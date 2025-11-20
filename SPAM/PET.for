@@ -28,15 +28,13 @@
 !   H  PETPTH Calculates Priestly-Taylor potential evapotranspiration
 !             using hourly temperature and radiation. Also includes a VPD
 !             effect to the transpiration
-!   F  PETMON  Calculates potential evapotranspiration using the
+!   B  PETMON  Calculates potential evapotranspiration using the
 !              original Penman-Monteith equation, implemented with a
 !              modified surface (rc) to aerodynamic (ra) resistance term.
 !   L  PETPER  Calculates potential evapotranspiration using the
 !              FAO-56 Penman-Monteith reference evapotranspiration
 !              formulation, implemented with a modified surface (rc)
 !              to aerodynamic (ra) resistance term.
-
-
 !  Also includes these subroutines:
 !      PSE        Potential soil evaporation
 !      FLOOD_EVAP Evaporation from water surface
@@ -145,7 +143,7 @@ C=======================================================================
 !         ------------------------
           !Observed Potential ET from Weather file (Future)
           !CASE ('O')
-          !    EO = EOMEAS
+          !    EO = EOMEASCALL PETMON
 !         ------------------------
           !Priestley-Taylor potential evapotranspiration hourly
           !including a VPD effect on transpiration
@@ -153,22 +151,28 @@ C=======================================================================
               CALL PETPTH(
      &        ET_ALB, TMAX, XHLAI, RADHR, TAIRHR,       !Input
      &        EO, ET0)                                  !Output
-!         -----------------------
+!         ------------------------
+          CASE DEFAULT
+              MSG(1) = "Undefined EVAPO parameter in FileX."
+              MSG(2) = "Unknown MEEVP in PET.for."
+              CALL WARNING(2,ERRKEY,MSG)
+              CALL ERROR(ERRKEY,1,FILEX,0)
+!         ------------------------
           !Penman–Monteith original potential evapotranspiration
           !with rc/ra modification (Pereira, 1995)
           CASE ('B')
             CALL PETMON(
-     &        ET_ALB, SRAD, TAVG, TDEW, TMAX, TMIN,    !Input
-     &        VAPR, WINDSP, WINDHT, XHLAI,             !Input
-     &        EO)                                      !Output
+     &        ET_ALB, SRAD, TAVG, TDEW,  !Input
+     &        TMAX, TMIN, VAPR, WINDSP, WINDHT, XHLAI, XELEV,    !Input
+     &        EO)                                         !Output
 !         ------------------------
           !Penman–Monteith FAO 56 original potential evapotranspiration
           !with rc/ra modification (Pereira, 1995)
           CASE ('L')
             CALL PETPER(
-     &        ET_ALB, SRAD, TAVG, TDEW, TMAX, TMIN,    !Input
-     &        VAPR, WINDSP, WINDHT, XHLAI,             !Input
-     &        EO)                                      !Output
+     &        ET_ALB, SRAD, TAVG, TDEW,  !Input
+     &        TMAX, TMIN, VAPR, WINDSP, WINDHT, XHLAI,    !Input
+     &        EO)                                         !Output
 !         ------------------------
               
       END SELECT
@@ -176,7 +180,6 @@ C=======================================================================
       RETURN
           END SUBROUTINE PET
 
-        
 C=======================================================================
 
 C=======================================================================
@@ -1440,100 +1443,142 @@ C=======================================================================
 C=======================================================================
 
 
+      
 
 C=======================================================================
-C  PETMON – Equação (5) com UNIDADES CONSISTENTES COM FAO56
+C  PETMON – Implementação correta da Equação (5) de Penman–Monteith
+C  Ajustada para:
+C   - Unidades coerentes
+C   - Conversão MJ → mm
+C   - Cp e rho nas unidades corretas
+C   - Mesmo esquema de vento/radiação usado em PETPER
+C   - Enviar REFET/KC/KE/KCB ao SPAM (necessário para particionar ET)
 C=======================================================================
+
       SUBROUTINE PETMON(
-     &   MSALB, SRAD, TAVG, TDEW, TMAX, TMIN,
-     &   VAPR, WINDSP, WINDHT, XHLAI,
-     &   EO)
+     &   MSALB, SRAD, TAVG, TDEW,
+     &   TMAX, TMIN, VAPR, WINDSP, WINDHT, XHLAI,
+     &   XELEV,
+     &   EO )
 
+      USE ModuleData
       IMPLICIT NONE
       SAVE
 
-      EXTERNAL VPSAT, VPSLOP
-      REAL VPSAT, VPSLOP
+C-----------------------------------------------------------------------
+C ENTRADAS
+C-----------------------------------------------------------------------
+      REAL MSALB, SRAD, TAVG, TDEW
+      REAL TMAX, TMIN, VAPR
+      REAL WINDSP, WINDHT, XHLAI
+      REAL XELEV
 
-      REAL MSALB, SRAD, TAVG, TDEW, TMAX, TMIN
-      REAL VAPR, WINDSP, WINDHT, XHLAI
+C SAÍDA
       REAL EO
 
-      REAL ESAT, EAIR, VPD
-      REAL S, gamma
-      REAL ALBEDO, RNET, G
-      REAL WINDMS
-      REAL ra, rc_over_ra
-      REAL LHVAP_MJkg
-      REAL aerodynamic_MJ
-      REAL denom
+C-----------------------------------------------------------------------
+C VARIÁVEIS INTERNAS
+C-----------------------------------------------------------------------
+      REAL es, ea, VPD
+      REAL delta, gamma
+      REAL Rns, Rnl, Rnet
+      REAL Tkelv_max, Tkelv_min
+      REAL u2, ra, rc_over_ra
+      REAL Patm
+      REAL Cp_air, rho_air
+      REAL numerator, denominator
+      REAL lambda
 
-!-------------------------------------------------------
-! CONSTANTES
-      gamma = 0.0622           ! kPa/°C
-      G = 0.0
+C-----------------------------------------------------------------------
+C 1) Velocidade do vento a 2 m (FAO56) – igual PETPER
+C    WINDSP vem em km/d → PET já recebe WINDSP ajustado pelo WEATHR
+C-----------------------------------------------------------------------
+      u2 = WINDSP * 4.87 / ALOG(67.8 * WINDHT - 5.42)
+      IF (u2 .LT. 0.1) u2 = 0.1
 
-! conversão vento km/d → m/s
-      WINDMS = WINDSP / 86.4
-      IF (WINDMS .LE. 1e-6) WINDMS = 1e-6
+C-----------------------------------------------------------------------
+C 2) Pressões de vapor (kPa)
+C-----------------------------------------------------------------------
+      es = 0.6108 * EXP(17.27*TAVG/(TAVG+237.3))
+      ea = 0.6108 * EXP(17.27*TDEW/(TDEW+237.3))
+      VPD = MAX(0.0, es - ea)
 
-! pressão de vapor saturado (kPa)
-      ESAT = (VPSAT(TMAX) + VPSAT(TMIN)) / 2000.0   ! Pa → kPa
+C-----------------------------------------------------------------------
+C 3) Inclinação da curva de saturação (kPa/°C)
+C-----------------------------------------------------------------------
+      delta = 4098.0 * es / ((TAVG+237.3)*(TAVG+237.3))
 
-! pressão atual (kPa)
-      IF (VAPR .GT. 1E-6) THEN
-         EAIR = VAPR / 1000.0        ! Pa → kPa
-      ELSE
-         EAIR = VPSAT(TDEW) / 1000.0 ! Pa → kPa
-      ENDIF
+C-----------------------------------------------------------------------
+C 4) Pressão atmosférica e γ psicrométrico
+C-----------------------------------------------------------------------
+      Patm  = 101.3 * ((293.0 - 0.0065*XELEV)/293.0)**5.26   ! kPa
+      gamma = 0.000665 * Patm
 
-      VPD = MAX(0.0, ESAT - EAIR)    ! kPa
+C-----------------------------------------------------------------------
+C 5) Radiação líquida FAO56
+C-----------------------------------------------------------------------
+      Rns = (1.0 - MSALB) * SRAD
 
-! declividade curva vapor saturado (kPa/°C)
-      S = (VPSLOP(TMAX) + VPSLOP(TMIN)) / 2000.0
+      Tkelv_max = TMAX + 273.16
+      Tkelv_min = TMIN + 273.16
 
-! albedo
-      IF (XHLAI .LE. 0.0) THEN
-         ALBEDO = MSALB
-      ELSE
-         ALBEDO = 0.23
-      ENDIF
+      Rnl = 4.903E-9 *
+     &     ((Tkelv_max**4 + Tkelv_min**4)/2.0) *
+     &     (0.34 - 0.14*SQRT(ea))
 
-! radiação líquida (MJ/m2/d)
-      RNET = (1.0 - ALBEDO) * SRAD
+      Rnet = Rns - Rnl
 
-! resistências
-      ra = 208.0 / WINDMS
-      rc_over_ra = 3.414 * SQRT(WINDMS) - 3.205
+C-----------------------------------------------------------------------
+C 6) Resistência aerodinâmica (s/m)
+C-----------------------------------------------------------------------
+      ra = 208.0 / u2
 
-! calor latente MJ/kg
-      LHVAP_MJkg = (2501.0 - 2.373*TAVG) / 1000.0
+C-----------------------------------------------------------------------
+C 7) Termo rc/ra (adimensional)
+C-----------------------------------------------------------------------
+      rc_over_ra = 3.414 * SQRT(u2) - 3.205
 
-! termo aerodinâmico em MJ/m2/d (convertido corretamente)
-      aerodynamic_MJ =  (1.213 * 1.0048 * 1000.0 * VPD / ra) * 86400.0 / 1e6
+C-----------------------------------------------------------------------
+C 8) Termos físicos corretos
+C-----------------------------------------------------------------------
+      Cp_air  = 1.013E-3     ! MJ/kg°C
+      rho_air = 1.225        ! kg/m³
+      lambda  = 2.45         ! MJ/kg (latent heat)
 
-! denominador
-      denom = S + gamma*(1.0 + rc_over_ra)
+C-----------------------------------------------------------------------
+C 9) Equação (5) – Penman–Monteith original (MJ/m²/d)
+C-----------------------------------------------------------------------
+      numerator =
+     &   delta * Rnet
+     & + 1000.0 * rho_air * Cp_air * (VPD / ra) ! <--- ADICIONAMOS 1000.0
 
-! equação (5)
-      EO = (S*(RNET - G) + aerodynamic_MJ/LHVAP_MJkg) / denom
+      denominator =
+     &   delta + gamma * (1.0 + rc_over_ra)
 
-      EO = MAX(EO, 0.0001)
+      EO = numerator / denominator        ! em MJ/m²/d
 
+C-----------------------------------------------------------------------
+C 10) Converter MJ/m²/d → mm/d
+C-----------------------------------------------------------------------
+      EO = EO / lambda
+      EO = MAX(EO, 0.0)
+
+C-----------------------------------------------------------------------
       RETURN
       END SUBROUTINE PETMON
 
+C=======================================================================
+
+
+
 
       
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! 
-
       
+
 C=======================================================================
 C  PETPER - FAO56 PM with Pereira rc/ra modification sem kc igual no petpen pq não precisa no ceres só no cropgro
 C=======================================================================
-C=======================================================================
-C  PETPER - FAO-56 Penman-Monteith with Pereira aerodynamic functions
-C=======================================================================
+
       SUBROUTINE PETPER(
      &   MSALB, SRAD, TAVG, TDEW, TMAX, TMIN,
      &   VAPR, WINDSP, WINDHT, XHLAI,
@@ -1627,11 +1672,10 @@ C=======================================================================
 
       RETURN
       END SUBROUTINE PETPER
+C=======================================================================
 
-      
-      
-      
-      
+
+
       
 
 !=======================================================================
